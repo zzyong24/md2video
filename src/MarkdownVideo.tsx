@@ -679,7 +679,7 @@ const SceneChrome: React.FC<{
       <div style={styles.topBar}>
         <div style={{...styles.badge, borderColor: `${accentColor}88`, color: accentColor}}>
           <IconBadge name={sceneIcon} color={accentColor} size={42} tone="soft" />
-          <span style={styles.badgeText}>Markdown → Video</span>
+          <span style={styles.badgeText}>Moonlitclear</span>
         </div>
         <div style={styles.metaGroup}>
           <div style={styles.metaText}>
@@ -708,7 +708,7 @@ const SceneChrome: React.FC<{
             <AppIcon name="list" size={16} color="#93c5fd" />
             <span>Scene {slideIndex + 1}</span>
           </div>
-          <div style={styles.footerMeta}>
+          {/* <div style={styles.footerMeta}>
             <AppIcon name="clock" size={16} color="#93c5fd" />
             <span>{durationSeconds}s</span>
           </div>
@@ -717,7 +717,7 @@ const SceneChrome: React.FC<{
               <AppIcon name="spark" size={16} color="#0f172a" />
               <span>Qwen TTS</span>
             </div>
-          ) : null}
+          ) : null} */}
         </div>
         <div style={styles.progressTrack}>
           <div
@@ -732,7 +732,7 @@ const SceneChrome: React.FC<{
 
       {activeCaption ? (
         <div style={{...styles.captionShell, opacity: captionOpacity}}>
-          <div style={styles.captionEyebrow}>字幕 / Caption</div>
+          {/* <div style={styles.captionEyebrow}>字幕 / Caption</div> */}
           <div style={styles.captionText}>{activeCaption.text}</div>
         </div>
       ) : null}
@@ -871,7 +871,7 @@ const SplitListSlideLayout: React.FC<{
                     background: `${toneColor}14`,
                   }}
                 >
-                  {getIconLabel(itemIcon)}
+                  {/* {getIconLabel(itemIcon)} */}
                 </div>
               </div>
             </div>
@@ -981,7 +981,7 @@ const GridSlideLayout: React.FC<{
                       background: `${toneColor}14`,
                     }}
                   >
-                    {getIconLabel(itemIcon)}
+                    {/* {getIconLabel(itemIcon)} */}
                   </div>
                 </div>
               </div>
@@ -1087,7 +1087,7 @@ const TimelineSlideLayout: React.FC<{
                         background: `${toneColor}14`,
                       }}
                     >
-                      {getIconLabel(itemIcon)}
+                      {/* {getIconLabel(itemIcon)} */}
                     </div>
                   </div>
                   <div style={styles.timelineText}>{item}</div>
@@ -1170,7 +1170,7 @@ const SpotlightSlideLayout: React.FC<{
                           background: `${toneColor}14`,
                         }}
                       >
-                        {getIconLabel(itemIcon)}
+                        {/* {getIconLabel(itemIcon)} */}
                       </div>
                     </div>
                   </div>

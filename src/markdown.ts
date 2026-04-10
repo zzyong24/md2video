@@ -111,7 +111,7 @@ const parseNumericValue = (value: string) => {
   return Number.isFinite(parsed) ? parsed : undefined;
 };
 
-const parseFrontmatter = (markdown: string) => {
+export const parseFrontmatter = (markdown: string) => {
   const normalized = normalize(markdown);
 
   if (!normalized.startsWith('---\n')) {

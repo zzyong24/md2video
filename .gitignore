@@ -3,6 +3,11 @@ build
 dist
 public/generated
 .venv-qwen
+.venv-cosyvoice
 .models
 log
 .DS_Store
+.cache
+.workbuddy
+*.zip
+*.remotion.md

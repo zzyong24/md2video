@@ -12,7 +12,8 @@
     "render": "remotion render",
     "render:md": "node scripts/render-markdown.mjs",
     "qwen:doctor": "node scripts/check-qwen.mjs",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "convert": "npx tsx scripts/md-to-remotion.ts"
   },
   "keywords": [
     "markdown",

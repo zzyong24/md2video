@@ -10,6 +10,7 @@ export const MAX_SLIDE_SECONDS = 9;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const QWEN_WORKER_PATH = join(__dirname, '..', 'qwen_tts_worker.py');
+const COSYVOICE_WORKER_PATH = join(__dirname, '..', 'cosyvoice_tts_worker.py');
 
 export const clamp = (value, min, max) => {
   return Math.min(Math.max(value, min), max);
@@ -245,6 +246,10 @@ const normalizeTtsProvider = (value) => {
     return 'qwen-local';
   }
 
+  if (normalized === 'cosyvoice' || normalized === 'cosyvoice-local') {
+    return 'cosyvoice-local';
+  }
+
   return normalized;
 };
 
@@ -319,6 +324,15 @@ const resolveDefaultQwenPython = () => {
   return existsSync(localVenvPython) ? localVenvPython : 'python3';
 };
 
+const resolveDefaultCosyvoicePython = () => {
+  if (process.env.COSYVOICE_PYTHON) {
+    return process.env.COSYVOICE_PYTHON;
+  }
+
+  const localVenvPython = join(process.cwd(), '.venv-cosyvoice', 'bin', 'python');
+  return existsSync(localVenvPython) ? localVenvPython : 'python3';
+};
+
 const resolveLocalQwenModelPath = (modelName) => {
   const normalized = String(modelName ?? '').trim();
 
@@ -362,6 +376,21 @@ const resolveTtsConfig = ({meta, markdownText, availableVoices = []}) => {
     };
   }
 
+  if (provider === 'cosyvoice-local') {
+    return {
+      provider,
+      language,
+      requestedVoice,
+      voice: requestedVoice,
+      rate,
+      instruction,
+      referenceAudio: process.env.COSYVOICE_REFERENCE_AUDIO ?? meta.ttsReferenceAudio,
+      model: process.env.COSYVOICE_MODEL ?? meta.ttsModel ?? 'CosyVoice-300M-SFT',
+      speed: parseFloat(process.env.COSYVOICE_SPEED ?? '1.0'),
+      pythonCommand: resolveDefaultCosyvoicePython(),
+    };
+  }
+
   return {
     provider: 'system',
     language,
@@ -402,6 +431,16 @@ const runQwenWorker = ({pythonCommand, args = [], payload}) => {
     encoding: 'utf8',
     input: payload ? JSON.stringify(payload) : undefined,
     maxBuffer: 10 * 1024 * 1024,
+  });
+
+  return result;
+};
+
+const runCosyvoiceWorker = ({pythonCommand, args = [], payload}) => {
+  const result = spawnSync(pythonCommand, [COSYVOICE_WORKER_PATH, ...args], {
+    encoding: 'utf8',
+    input: payload ? JSON.stringify(payload) : undefined,
+    maxBuffer: 50 * 1024 * 1024,
   });
 
   return result;
@@ -488,6 +527,42 @@ const generateSpeechWithQwen = ({slides, ttsConfig}) => {
   }
 };
 
+const generateSpeechWithCosyvoice = ({slides, ttsConfig}) => {
+  if (!ttsConfig.referenceAudio) {
+    throw new Error('CosyVoice 需要参考音频。请设置环境变量 COSYVOICE_REFERENCE_AUDIO 或在 frontmatter 中添加 ttsReferenceAudio 字段。');
+  }
+
+  const items = slides
+    .filter((slide) => slide.narration)
+    .map((slide) => ({
+      text: slide.narration,
+      outputPath: slide.audioOutputPath,
+      language: ttsConfig.language,
+    }));
+
+  if (items.length === 0) {
+    return;
+  }
+
+  console.log(`[cosyvoice] using model: ${ttsConfig.model}, reference: ${ttsConfig.referenceAudio}`);
+
+  const result = runCosyvoiceWorker({
+    pythonCommand: ttsConfig.pythonCommand,
+    payload: {
+      model: ttsConfig.model,
+      reference_audio: ttsConfig.referenceAudio,
+      speed: ttsConfig.speed,
+      items,
+    },
+  });
+
+  if (result.status !== 0) {
+    const parsed = parseWorkerJson(result.stdout) ?? parseWorkerJson(result.stderr);
+    const message = parsed?.error ?? result.stderr ?? result.stdout ?? 'CosyVoice worker 执行失败';
+    throw new Error(`${message}\n\n可先执行: \`python scripts/cosyvoice_tts_worker.py --check\` 检查环境。`);
+  }
+};
+
 export const getAudioDurationInSeconds = (audioPath) => {
   const ffprobeResult = spawnSync(
     'ffprobe',
@@ -547,6 +622,8 @@ export const createPresentationAssets = ({markdownText, fps, assetDir, assetPref
 
   if (ttsConfig.provider === 'qwen-local') {
     generateSpeechWithQwen({slides: slideDrafts, ttsConfig});
+  } else if (ttsConfig.provider === 'cosyvoice-local') {
+    generateSpeechWithCosyvoice({slides: slideDrafts, ttsConfig});
   } else {
     slideDrafts.forEach((slide) => {
       if (!slide.narration) {
@@ -597,6 +674,7 @@ export const createPresentationAssets = ({markdownText, fps, assetDir, assetPref
       ttsModel: ttsConfig.model,
       ttsLanguage: ttsConfig.language,
       ttsInstruction: ttsConfig.instruction,
+      ttsReferenceAudio: ttsConfig.referenceAudio,
     },
     slides,
     totalFrames,
