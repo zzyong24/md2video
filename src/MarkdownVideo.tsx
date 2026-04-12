@@ -28,18 +28,15 @@ const MermaidChart: React.FC<{code: string}> = ({code}) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [svg, setSvg] = useState<string>('');
   const [error, setError] = useState<string>('');
-
-  console.log('[MermaidChart] Rendering with code:', code.substring(0, 50));
+  const frame = useCurrentFrame();
 
   useEffect(() => {
     let cancelled = false;
 
     const renderMermaid = async () => {
-      console.log('[MermaidChart] Starting render...');
       try {
         const mermaid = await import('mermaid');
         const {default: mermaidLib} = mermaid;
-        console.log('[MermaidChart] Mermaid lib loaded');
 
         mermaidLib.initialize({
           startOnLoad: false,
@@ -78,13 +75,11 @@ const MermaidChart: React.FC<{code: string}> = ({code}) => {
           `mermaid-${Math.random().toString(36).slice(2)}`,
           code
         );
-        console.log('[MermaidChart] Rendered successfully, svg length:', renderedSvg.length);
 
         if (!cancelled) {
           setSvg(renderedSvg);
         }
       } catch (err) {
-        console.error('[MermaidChart] Render error:', err);
         if (!cancelled) {
           setError(err instanceof Error ? err.message : '渲染失败');
         }
@@ -97,6 +92,37 @@ const MermaidChart: React.FC<{code: string}> = ({code}) => {
       cancelled = true;
     };
   }, [code]);
+
+  // ── Mermaid 逐步显示：节点先出现，边后出现 ──
+  useEffect(() => {
+    if (!containerRef.current || !svg) return;
+
+    const nodes = containerRef.current.querySelectorAll('.node');
+    const edges = containerRef.current.querySelectorAll('.edgePath, .edgeLabel');
+
+    const totalElements = nodes.length + edges.length;
+    if (totalElements === 0) return;
+
+    const framesPerElement = Math.max(3, Math.floor(60 / Math.max(totalElements, 1)));
+    const startDelay = 10;
+
+    nodes.forEach((node, i) => {
+      const el = node as HTMLElement;
+      const elementFrame = startDelay + i * framesPerElement;
+      const progress = Math.min(1, Math.max(0, (frame - elementFrame) / 6));
+      el.style.opacity = String(progress);
+      el.style.transform = `scale(${0.85 + progress * 0.15})`;
+      el.style.transformOrigin = 'center center';
+    });
+
+    const edgeStart = startDelay + nodes.length * framesPerElement;
+    edges.forEach((edge, i) => {
+      const el = edge as HTMLElement;
+      const elementFrame = edgeStart + i * Math.max(2, Math.floor(framesPerElement / 2));
+      const progress = Math.min(1, Math.max(0, (frame - elementFrame) / 4));
+      el.style.opacity = String(progress);
+    });
+  }, [frame, svg]);
 
   if (error) {
     return (
@@ -933,6 +959,35 @@ const useIconPop = (frame: number, fps: number, delay = 4): React.CSSProperties 
   };
 };
 
+// ── 数字计数动画 ─────────────────────────────────────────
+const AnimatedNumber: React.FC<{text: string; frame: number}> = ({text, frame}) => {
+  const parts = text.split(/(\d+(?:\.\d+)?)/g);
+  const countStart = 8;
+  const countDuration = 18;
+
+  return (
+    <>
+      {parts.map((part, i) => {
+        const num = parseFloat(part);
+        if (!isNaN(num) && String(num) === part) {
+          const progress = interpolate(frame, [countStart, countStart + countDuration], [0, 1], {
+            extrapolateLeft: 'clamp',
+            extrapolateRight: 'clamp',
+            easing: Easing.out(Easing.cubic),
+          });
+          const current = num % 1 === 0
+            ? Math.round(num * progress)
+            : (num * progress).toFixed(1);
+          return <span key={i}>{current}</span>;
+        }
+        return <span key={i}>{part}</span>;
+      })}
+    </>
+  );
+};
+
+const hasDigit = (text: string) => /\d/.test(text);
+
 const HeroSlideLayout: React.FC<{
   accentColor: string;
   presentation: MarkdownPresentation;
@@ -965,7 +1020,9 @@ const HeroSlideLayout: React.FC<{
           </div>
           <div style={{...styles.heroKicker, color: accentColor, marginBottom: 0}}>Featured Topic</div>
         </div>
-        <div style={styles.heroHeading}>{slide.heading}</div>
+        <div style={styles.heroHeading}>
+          {hasDigit(slide.heading) ? <AnimatedNumber text={slide.heading} frame={frame} /> : slide.heading}
+        </div>
         {lead ? <div style={styles.heroLead}>{lead}</div> : null}
         {supportText ? <div style={styles.heroSupport}>{supportText}</div> : null}
         {highlightItems.length > 0 ? (
@@ -1346,8 +1403,12 @@ const SpotlightSlideLayout: React.FC<{
             <IconBadge name={slideIcon} color={accentColor} size={54} tone="solid" />
             <div style={{...styles.kicker, color: accentColor, marginBottom: 0}}>Takeaway</div>
           </div>
-          <div style={styles.spotlightHeading}>{slide.heading}</div>
-          <div style={styles.spotlightQuote}>“{spotlight}”</div>
+          <div style={styles.spotlightHeading}>
+            {hasDigit(slide.heading) ? <AnimatedNumber text={slide.heading} frame={frame} /> : slide.heading}
+          </div>
+          <div style={styles.spotlightQuote}>
+            “{hasDigit(spotlight) ? <AnimatedNumber text={spotlight} frame={frame} /> : spotlight}”
+          </div>
           {support ? <div style={styles.spotlightSupport}>{support}</div> : null}
         </div>
 
@@ -1402,10 +1463,15 @@ const CodeSlideLayout: React.FC<{
   slideIndex: number;
   structure: SlideStructure;
 }> = ({accentColor, presentation, slide, slideIndex, structure}) => {
+  const frame = useCurrentFrame();
   const lead = structure.paragraphs[0] ?? getNarrationSentences(slide.narration)[0] ?? '';
   const codeLines = (structure.codeBlock ?? '').split('\n');
   const slideIcon = getSlideIcon(slide, 'code', structure);
   const isMermaid = structure.codeLanguage === 'mermaid';
+
+  // 打字机参数：行多时加速
+  const typewriterDelay = 8; // 前 8 帧留给整体入场
+  const framesPerLine = codeLines.length > 15 ? 2 : 3;
 
   return (
     <SceneChrome
@@ -1453,12 +1519,37 @@ const CodeSlideLayout: React.FC<{
             </div>
           ) : (
             <div style={styles.codeBody}>
-              {codeLines.map((line, index) => (
-                <div key={`${line}-${index}`} style={styles.codeRow}>
-                  <div style={styles.codeLineNumber}>{index + 1}</div>
-                  <div style={styles.codeLineText}>{line || ' '}</div>
-                </div>
-              ))}
+              {codeLines.map((line, index) => {
+                const lineStart = typewriterDelay + index * framesPerLine;
+                const lineProgress = interpolate(frame, [lineStart, lineStart + 4], [0, 1], {
+                  extrapolateLeft: 'clamp',
+                  extrapolateRight: 'clamp',
+                  easing: Easing.out(Easing.cubic),
+                });
+                const isCurrentLine = frame >= lineStart && frame < lineStart + framesPerLine + 4;
+                const cursorVisible = isCurrentLine && lineProgress > 0.3 && Math.sin(frame * 0.35) > 0;
+
+                return (
+                  <div
+                    key={`${line}-${index}`}
+                    style={{
+                      ...styles.codeRow,
+                      opacity: lineProgress,
+                      background: isCurrentLine ? `${accentColor}0d` : 'transparent',
+                      borderLeft: isCurrentLine ? `2px solid ${accentColor}66` : '2px solid transparent',
+                      transition: 'background 0.1s',
+                    }}
+                  >
+                    <div style={styles.codeLineNumber}>{index + 1}</div>
+                    <div style={styles.codeLineText}>
+                      {line || ' '}
+                      {cursorVisible ? (
+                        <span style={{color: accentColor, fontWeight: 700, marginLeft: 1}}>▎</span>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

@@ -15,6 +15,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const QWEN_WORKER_PATH = join(__dirname, '..', 'qwen_tts_worker.py');
 const COSYVOICE_WORKER_PATH = join(__dirname, '..', 'cosyvoice_tts_worker.py');
+const WHISPER_WORKER_PATH = join(__dirname, '..', 'whisper_align_worker.py');
 
 // ── TTS 缓存 ────────────────────────────────────────────────
 const TTS_CACHE_DIR = join(process.cwd(), '.cache', 'tts');
@@ -891,6 +892,94 @@ const generateSpeechWithCosyvoice = ({slides, ttsConfig}) => {
   for (const item of uncachedItems) saveTtsCache(item.hash, item.outputPath);
 };
 
+// ── Whisper 对齐（可选，WHISPER_ALIGN=1 启用）─────────────
+
+const WHISPER_ENABLED = process.env.WHISPER_ALIGN === '1' || process.env.WHISPER_ALIGN === 'true';
+const WHISPER_MODEL = process.env.WHISPER_MODEL ?? 'base';
+
+const resolveWhisperPython = () => {
+  if (process.env.WHISPER_PYTHON) return process.env.WHISPER_PYTHON;
+  // 复用 CosyVoice venv
+  if (process.env.COSYVOICE_PYTHON) return process.env.COSYVOICE_PYTHON;
+  const localVenvPython = join(process.cwd(), '.venv-cosyvoice', 'bin', 'python');
+  return existsSync(localVenvPython) ? localVenvPython : 'python3';
+};
+
+const runWhisperAlignment = async (items) => {
+  const pythonCommand = resolveWhisperPython();
+  const payload = {model: WHISPER_MODEL, items};
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(pythonCommand, ['-u', WHISPER_WORKER_PATH], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const stdoutLines = [];
+    const stderrRl = createInterface({input: child.stderr});
+    stderrRl.on('line', (line) => {
+      if (line.includes('[whisper]')) console.log(line);
+    });
+
+    const stdoutRl = createInterface({input: child.stdout});
+    stdoutRl.on('line', (line) => stdoutLines.push(line));
+
+    child.stdin.write(JSON.stringify(payload));
+    child.stdin.end();
+
+    child.on('close', (code) => {
+      if (code !== 0) {
+        console.warn('[whisper] alignment failed, falling back to weight-based captions');
+        resolve(null);
+        return;
+      }
+      const last = [...stdoutLines].reverse().find((l) => { try { JSON.parse(l); return true; } catch { return false; } });
+      if (last) {
+        try { resolve(JSON.parse(last)); } catch { resolve(null); }
+      } else {
+        resolve(null);
+      }
+    });
+
+    child.on('error', () => {
+      console.warn('[whisper] worker not available, falling back to weight-based captions');
+      resolve(null);
+    });
+  });
+};
+
+/**
+ * 用 Whisper 时间戳构建 caption cues（替代字符权重版）
+ */
+const buildCaptionCuesFromAlignment = (segments, fps) => {
+  if (!segments || segments.length === 0) return null;
+
+  return segments.map((seg, i) => ({
+    id: `cue-${i + 1}`,
+    text: seg.text,
+    startFrame: Math.round(seg.start * fps),
+    endFrame: Math.round(seg.end * fps),
+  }));
+};
+
+/**
+ * 检查 Whisper 对齐缓存
+ */
+const checkAlignCache = (hash) => {
+  const cachePath = join(TTS_CACHE_DIR, `${hash}.align.json`);
+  if (existsSync(cachePath)) {
+    try {
+      return JSON.parse(readFileSync(cachePath, 'utf8'));
+    } catch { return null; }
+  }
+  return null;
+};
+
+const saveAlignCache = (hash, segments) => {
+  mkdirSync(TTS_CACHE_DIR, {recursive: true});
+  const cachePath = join(TTS_CACHE_DIR, `${hash}.align.json`);
+  writeFileSync(cachePath, JSON.stringify(segments), 'utf8');
+};
+
 export const getAudioDurationInSeconds = (audioPath) => {
   const ffprobeResult = spawnSync(
     'ffprobe',
@@ -974,6 +1063,40 @@ export const createPresentationAssetsAsync = async ({markdownText, fps, assetDir
     console.log('[pipeline] 跳过语音生成 (skipTts=true)');
   }
 
+  // ── Whisper 对齐（可选）──
+  let whisperResults = new Map();
+  if (WHISPER_ENABLED && !skipTts) {
+    const alignItems = slideDrafts
+      .filter((s) => s.narration && existsSync(s.audioOutputPath))
+      .map((s) => {
+        const hash = ttsHash(normalizeForTTS(s.narration), ['whisper', WHISPER_MODEL]);
+        const cached = checkAlignCache(hash);
+        return {audioPath: s.audioOutputPath, text: s.narration, id: s.id, hash, cached};
+      });
+
+    const uncached = alignItems.filter((it) => !it.cached);
+    // 先填入缓存命中的
+    for (const it of alignItems) {
+      if (it.cached) whisperResults.set(it.id, it.cached);
+    }
+
+    if (uncached.length > 0) {
+      console.log(`[whisper] aligning ${uncached.length} slides (${alignItems.length - uncached.length} cached)`);
+      const result = await runWhisperAlignment(
+        uncached.map((it) => ({audio_path: it.audioPath, text: it.text}))
+      );
+      if (result?.results) {
+        uncached.forEach((it, i) => {
+          const segments = result.results[i]?.segments;
+          if (segments?.length > 0) {
+            whisperResults.set(it.id, segments);
+            saveAlignCache(it.hash, segments);
+          }
+        });
+      }
+    }
+  }
+
   const slides = slideDrafts.map((slide) => {
     const audioDurationInFrames = (!skipTts && slide.narration)
       ? Math.max(1, Math.round(getAudioDurationInSeconds(slide.audioOutputPath) * fps))
@@ -985,6 +1108,11 @@ export const createPresentationAssetsAsync = async ({markdownText, fps, assetDir
     );
     const cueDurationInFrames = audioDurationInFrames ?? durationInFrames;
 
+    // Whisper 对齐优先，fallback 到字符权重
+    const whisperSegments = whisperResults.get(slide.id);
+    const captionCues = (whisperSegments && buildCaptionCuesFromAlignment(whisperSegments, fps))
+      || buildCaptionCues(slide.narration, cueDurationInFrames, fps);
+
     return {
       id: slide.id,
       heading: slide.heading,
@@ -992,7 +1120,7 @@ export const createPresentationAssetsAsync = async ({markdownText, fps, assetDir
       narration: slide.narration,
       wordCount: slide.wordCount,
       durationInFrames,
-      captionCues: buildCaptionCues(slide.narration, cueDurationInFrames, fps),
+      captionCues,
       audioSrc: (!skipTts && slide.narration) ? slide.relativeAudioPath : undefined,
       audioDurationInFrames,
     };
