@@ -8,6 +8,8 @@ export type PresentationMeta = {
   ttsModel?: string;
   ttsLanguage?: string;
   ttsInstruction?: string;
+  ttsReferenceAudio?: string;
+  ttsPromptText?: string;
 };
 
 export type CaptionCue = {

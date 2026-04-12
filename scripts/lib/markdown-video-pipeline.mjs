@@ -1,12 +1,14 @@
-import {spawnSync} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {createInterface} from 'node:readline';
 
 export const DEFAULT_FPS = 30;
 export const AUDIO_TAIL_SECONDS = 0.45;
 export const MIN_SLIDE_SECONDS = 3;
 export const MAX_SLIDE_SECONDS = 9;
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const QWEN_WORKER_PATH = join(__dirname, '..', 'qwen_tts_worker.py');
@@ -388,6 +390,7 @@ const resolveTtsConfig = ({meta, markdownText, availableVoices = []}) => {
       model: process.env.COSYVOICE_MODEL ?? meta.ttsModel ?? 'CosyVoice-300M-SFT',
       speed: parseFloat(process.env.COSYVOICE_SPEED ?? '1.0'),
       pythonCommand: resolveDefaultCosyvoicePython(),
+      promptText: process.env.COSYVOICE_PROMPT_TEXT ?? meta.ttsPromptText,
     };
   }
 
@@ -426,24 +429,186 @@ export const generateSpeech = ({text, voice, rate, outputPath}) => {
   }
 };
 
-const runQwenWorker = ({pythonCommand, args = [], payload}) => {
-  const result = spawnSync(pythonCommand, [QWEN_WORKER_PATH, ...args], {
-    encoding: 'utf8',
-    input: payload ? JSON.stringify(payload) : undefined,
-    maxBuffer: 10 * 1024 * 1024,
-  });
+// ========== 异步执行 Worker（带实时日志）==========
 
-  return result;
+const runWorkerAsync = ({pythonCommand, workerPath, payload, label}) => {
+  return new Promise((resolve, reject) => {
+    const startTime = Date.now();
+    const stdoutLines = [];
+    const stderrLines = [];
+    
+    console.log(`[${label}] 启动 worker...`);
+    
+    const child = spawn(pythonCommand, ['-u', workerPath], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    
+    // 实时转发 stdout
+    const stdoutRl = createInterface({input: child.stdout});
+    stdoutRl.on('line', (line) => {
+      stdoutLines.push(line);
+      // 实时打印进度信息
+      if (line.includes('[PROGRESS]') || line.includes('[cosyvoice]')) {
+        console.log(line);
+      }
+    });
+    
+    // 实时转发 stderr
+    const stderrRl = createInterface({input: child.stderr});
+    stderrRl.on('line', (line) => {
+      stderrLines.push(line);
+      // 错误信息实时打印
+      if (line.includes('[cosyvoice]') || line.includes('Error') || line.includes('错误')) {
+        console.error(line);
+      }
+    });
+    
+    // 发送输入数据
+    child.stdin.write(JSON.stringify(payload));
+    child.stdin.end();
+    
+    // 处理进程结束
+    child.on('close', (code) => {
+      const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+      console.log(`[${label}] Worker 完成，耗时 ${elapsed}s，退出码: ${code}`);
+      
+      if (code !== 0) {
+        const errorMsg = stderrLines.join('\n') || stdoutLines.join('\n') || `${label} worker 执行失败`;
+        reject(new Error(errorMsg));
+        return;
+      }
+      
+      // 解析最后的 JSON 输出
+      const lastJsonLine = [...stdoutLines].reverse().find(line => {
+        try {
+          JSON.parse(line);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      
+      if (lastJsonLine) {
+        try {
+          const result = JSON.parse(lastJsonLine);
+          resolve(result);
+        } catch {
+          resolve({success: true, rawOutput: stdoutLines.join('\n')});
+        }
+      } else {
+        resolve({success: true, rawOutput: stdoutLines.join('\n')});
+      }
+    });
+    
+    child.on('error', (err) => {
+      reject(new Error(`Failed to start ${label} worker: ${err.message}`));
+    });
+  });
 };
 
-const runCosyvoiceWorker = ({pythonCommand, args = [], payload}) => {
-  const result = spawnSync(pythonCommand, [COSYVOICE_WORKER_PATH, ...args], {
-    encoding: 'utf8',
-    input: payload ? JSON.stringify(payload) : undefined,
-    maxBuffer: 50 * 1024 * 1024,
+const runQwenWorkerAsync = ({pythonCommand, payload}) => {
+  return runWorkerAsync({
+    pythonCommand,
+    workerPath: QWEN_WORKER_PATH,
+    payload,
+    label: 'qwen-local'
   });
+};
 
-  return result;
+const runCosyvoiceWorkerAsync = async ({pythonCommand, payload}) => {
+  // 使用文件传递参数，避免 stdin 管道问题
+  const fs = await import('fs');
+  const os = await import('os');
+  const path = await import('path');
+  
+  const tmpDir = os.tmpdir();
+  const inputFile = path.join(tmpDir, `cosyvoice-input-${Date.now()}.json`);
+  
+  // 写入任务数据到临时文件
+  fs.writeFileSync(inputFile, JSON.stringify(payload));
+  
+  // 调用 worker，传递文件路径
+  return new Promise((resolve, reject) => {
+    const startTime = Date.now();
+    const stdoutLines = [];
+    const stderrLines = [];
+    
+    console.log(`[cosyvoice] 启动 worker...`);
+    
+    const child = spawn(pythonCommand, ['-u', COSYVOICE_WORKER_PATH, '--input-file', inputFile], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    
+    // 实时转发 stdout
+    const stdoutRl = createInterface({input: child.stdout});
+    stdoutRl.on('line', (line) => {
+      stdoutLines.push(line);
+      if (line.includes('[PROGRESS]') || line.includes('[cosyvoice]')) {
+        console.log(line);
+      }
+    });
+    
+    // 实时转发 stderr
+    const stderrRl = createInterface({input: child.stderr});
+    stderrRl.on('line', (line) => {
+      stderrLines.push(line);
+      if (line.includes('[cosyvoice]') || line.includes('Error') || line.includes('错误')) {
+        console.error(line);
+      }
+    });
+    
+    child.on('close', (code) => {
+      const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+      console.log(`[cosyvoice] Worker 完成，耗时 ${elapsed}s，退出码: ${code}`);
+      
+      // 清理临时文件
+      try {
+        if (fs.existsSync(inputFile)) {
+          fs.unlinkSync(inputFile);
+        }
+      } catch (e) {
+        // ignore cleanup errors
+      }
+      
+      if (code !== 0) {
+        const errorMsg = stderrLines.join('\n') || stdoutLines.join('\n') || 'cosyvoice worker 执行失败';
+        reject(new Error(errorMsg));
+        return;
+      }
+      
+      const lastJsonLine = [...stdoutLines].reverse().find(line => {
+        try {
+          JSON.parse(line);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      
+      if (lastJsonLine) {
+        try {
+          const result = JSON.parse(lastJsonLine);
+          resolve(result);
+        } catch {
+          resolve({success: true, rawOutput: stdoutLines.join('\n')});
+        }
+      } else {
+        resolve({success: true, rawOutput: stdoutLines.join('\n')});
+      }
+    });
+    
+    child.on('error', (err) => {
+      // 清理临时文件
+      try {
+        if (fs.existsSync(inputFile)) {
+          fs.unlinkSync(inputFile);
+        }
+      } catch (e) {
+        // ignore cleanup errors
+      }
+      reject(new Error(`Failed to start cosyvoice worker: ${err.message}`));
+    });
+  });
 };
 
 const parseWorkerJson = (text) => {
@@ -486,6 +651,98 @@ export const checkQwenLocalEnvironment = ({pythonCommand = process.env.QWEN_PYTH
     stderr: result.stderr,
   };
 };
+
+// ========== 异步语音生成 ==========
+
+const generateSpeechWithQwenAsync = async ({slides, ttsConfig}) => {
+  if (ttsConfig.mode === 'base') {
+    throw new Error('当前 `qwen-local` provider 暂不支持 Base/VoiceClone 模式，请先使用 VoiceDesign 或 CustomVoice 模型。');
+  }
+
+  const items = slides
+    .filter((slide) => slide.narration)
+    .map((slide) => ({
+      text: slide.narration,
+      outputPath: slide.audioOutputPath,
+      language: ttsConfig.language,
+      speaker: ttsConfig.voice,
+      instruct: ttsConfig.instruction,
+    }));
+
+  if (items.length === 0) {
+    return;
+  }
+
+  console.log(`[qwen-local] 使用模型: ${ttsConfig.model}`);
+  console.log(`[qwen-local] 待合成: ${items.length} 个音频`);
+
+  const result = await runQwenWorkerAsync({
+    pythonCommand: ttsConfig.pythonCommand,
+    payload: {
+      model: ttsConfig.model,
+      mode: ttsConfig.mode,
+      device: ttsConfig.device,
+      dtype: ttsConfig.dtype,
+      attnImplementation: ttsConfig.attnImplementation,
+      items,
+    },
+  });
+
+  if (!result.success) {
+    const message = result.error ?? 'Qwen3-TTS worker 执行失败';
+    throw new Error(`${message}\n\n可先执行: \`npm run qwen:doctor\` 检查本地 Python / qwen-tts 环境。`);
+  }
+};
+
+const generateSpeechWithCosyvoiceAsync = async ({slides, ttsConfig}) => {
+  if (!ttsConfig.referenceAudio) {
+    throw new Error('CosyVoice 需要参考音频。请设置环境变量 COSYVOICE_REFERENCE_AUDIO 或在 frontmatter 中添加 ttsReferenceAudio 字段。');
+  }
+
+  const items = slides
+    .filter((slide) => slide.narration)
+    .map((slide) => ({
+      text: slide.narration,
+      outputPath: slide.audioOutputPath,
+      language: ttsConfig.language,
+    }));
+
+  if (items.length === 0) {
+    return;
+  }
+
+  console.log(`[cosyvoice] 使用模型: ${ttsConfig.model}`);
+  console.log(`[cosyvoice] 参考音频: ${ttsConfig.referenceAudio}`);
+  console.log(`[cosyvoice] prompt_text: ${ttsConfig.promptText ? ttsConfig.promptText.substring(0, 50) + '...' : '(未设置，使用默认)'}`);
+  console.log(`[cosyvoice] 待合成: ${items.length} 个音频`);
+
+  const payload = {
+    model: ttsConfig.model,
+    reference_audio: ttsConfig.referenceAudio,
+    speed: ttsConfig.speed,
+    items,
+  };
+  
+  // 如果提供了 prompt_text，添加到 payload
+  if (ttsConfig.promptText) {
+    payload.prompt_text = ttsConfig.promptText;
+    console.log(`[cosyvoice] 已添加 prompt_text 到 payload`);
+  } else {
+    console.log(`[cosyvoice] 未设置 prompt_text，将使用 worker 默认值`);
+  }
+
+  const result = await runCosyvoiceWorkerAsync({
+    pythonCommand: ttsConfig.pythonCommand,
+    payload,
+  });
+
+  if (!result.success) {
+    const message = result.error ?? 'CosyVoice worker 执行失败';
+    throw new Error(`${message}\n\n可先执行: \`python scripts/cosyvoice_tts_worker.py --check\` 检查环境。`);
+  }
+};
+
+// ========== 同步版本（保留用于兼容）==========
 
 const generateSpeechWithQwen = ({slides, ttsConfig}) => {
   if (ttsConfig.mode === 'base') {
@@ -544,16 +801,23 @@ const generateSpeechWithCosyvoice = ({slides, ttsConfig}) => {
     return;
   }
 
-  console.log(`[cosyvoice] using model: ${ttsConfig.model}, reference: ${ttsConfig.referenceAudio}`);
+  const payload = {
+    model: ttsConfig.model,
+    reference_audio: ttsConfig.referenceAudio,
+    speed: ttsConfig.speed,
+    items,
+  };
+
+  // 添加 prompt_text（如果有）
+  if (ttsConfig.promptText) {
+    payload.prompt_text = ttsConfig.promptText;
+  }
+
+  console.log(`[cosyvoice] using model: ${ttsConfig.model}, reference: ${ttsConfig.referenceAudio}${ttsConfig.promptText ? ', with prompt_text' : ''}`);
 
   const result = runCosyvoiceWorker({
     pythonCommand: ttsConfig.pythonCommand,
-    payload: {
-      model: ttsConfig.model,
-      reference_audio: ttsConfig.referenceAudio,
-      speed: ttsConfig.speed,
-      items,
-    },
+    payload,
   });
 
   if (result.status !== 0) {
@@ -586,6 +850,109 @@ export const getAudioDurationInSeconds = (audioPath) => {
 
   throw new Error(`无法识别音频时长: ${audioPath}`);
 };
+
+// ========== 异步版本的主函数 ==========
+
+export const createPresentationAssetsAsync = async ({markdownText, fps, assetDir, assetPrefix, availableVoices, skipTts = false}) => {
+  const {body, meta} = parseFrontmatter(markdownText);
+  const rawSlides = body.split(/\n-{3,}\n/g).filter((slide) => slide.trim().length > 0);
+  const slidesSource = rawSlides.length > 0 ? rawSlides : [body];
+  const ttsConfig = resolveTtsConfig({meta, markdownText, availableVoices});
+
+  mkdirSync(assetDir, {recursive: true});
+
+  const slideDrafts = slidesSource.map((slideSource, index) => {
+    const cleanedMarkdown = stripControlComments(slideSource);
+    const {voiceoverText} = extractVoiceover(slideSource);
+    const narration = voiceoverText || markdownToPlainText(cleanedMarkdown);
+    const wordCount = getWordCount(cleanedMarkdown);
+    const explicitDurationInFrames = extractDurationInFrames(slideSource, fps);
+    const estimatedSeconds = 2.5 + getWordCount(narration || cleanedMarkdown) * 0.2;
+    const estimatedDurationInFrames = Math.round(clamp(estimatedSeconds, MIN_SLIDE_SECONDS, MAX_SLIDE_SECONDS) * fps);
+    const fileName = `slide-${String(index + 1).padStart(2, '0')}.wav`;
+    const audioOutputPath = join(assetDir, fileName);
+    const relativeAudioPath = `${assetPrefix}/${fileName}`;
+
+    return {
+      id: `slide-${index + 1}`,
+      heading: getHeading(cleanedMarkdown, index),
+      markdown: cleanedMarkdown,
+      narration,
+      wordCount,
+      explicitDurationInFrames,
+      estimatedDurationInFrames,
+      audioOutputPath,
+      relativeAudioPath,
+    };
+  });
+
+  // 使用异步版本生成语音（如果未设置跳过 TTS）
+  if (!skipTts) {
+    if (ttsConfig.provider === 'qwen-local') {
+      await generateSpeechWithQwenAsync({slides: slideDrafts, ttsConfig});
+    } else if (ttsConfig.provider === 'cosyvoice-local') {
+      await generateSpeechWithCosyvoiceAsync({slides: slideDrafts, ttsConfig});
+    } else {
+      slideDrafts.forEach((slide) => {
+        if (!slide.narration) {
+          return;
+        }
+
+        generateSpeech({
+          text: slide.narration,
+          voice: ttsConfig.voice,
+          rate: ttsConfig.rate,
+          outputPath: slide.audioOutputPath,
+        });
+      });
+    }
+  } else {
+    console.log('[pipeline] 跳过语音生成 (skipTts=true)');
+  }
+
+  const slides = slideDrafts.map((slide) => {
+    const audioDurationInFrames = (!skipTts && slide.narration)
+      ? Math.max(1, Math.round(getAudioDurationInSeconds(slide.audioOutputPath) * fps))
+      : undefined;
+    const durationInFrames = Math.max(
+      slide.explicitDurationInFrames ?? 0,
+      slide.estimatedDurationInFrames,
+      audioDurationInFrames ? audioDurationInFrames + Math.round(AUDIO_TAIL_SECONDS * fps) : 0,
+    );
+    const cueDurationInFrames = audioDurationInFrames ?? durationInFrames;
+
+    return {
+      id: slide.id,
+      heading: slide.heading,
+      markdown: slide.markdown,
+      narration: slide.narration,
+      wordCount: slide.wordCount,
+      durationInFrames,
+      captionCues: buildCaptionCues(slide.narration, cueDurationInFrames, fps),
+      audioSrc: (!skipTts && slide.narration) ? slide.relativeAudioPath : undefined,
+      audioDurationInFrames,
+    };
+  });
+
+  const totalFrames = slides.reduce((sum, slide) => sum + slide.durationInFrames, 0);
+
+  return {
+    meta: {
+      ...meta,
+      ttsProvider: ttsConfig.provider,
+      ttsVoice: ttsConfig.voice,
+      ttsRate: ttsConfig.rate,
+      ttsModel: ttsConfig.model,
+      ttsLanguage: ttsConfig.language,
+      ttsInstruction: ttsConfig.instruction,
+      ttsReferenceAudio: ttsConfig.referenceAudio,
+    },
+    slides,
+    totalFrames,
+  };
+};
+
+// ========== 同步版本（保留用于兼容）==========
 
 export const createPresentationAssets = ({markdownText, fps, assetDir, assetPrefix, availableVoices}) => {
   const {body, meta} = parseFrontmatter(markdownText);

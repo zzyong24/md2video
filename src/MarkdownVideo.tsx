@@ -1,5 +1,9 @@
+import React, {useEffect, useRef, useState} from 'react';
 import ReactMarkdown, {type Components} from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+
+// DEBUG: Mark that the module is loaded
+console.log('[MarkdownVideo] Module loaded');
 import {
   AbsoluteFill,
   Easing,
@@ -13,6 +17,114 @@ import {
 } from 'remotion';
 
 import {analyzeMarkdownPresentation, type CaptionCue, type MarkdownPresentation, type MarkdownSlide} from './markdown';
+
+// 辅助函数：判断是否应该在当前页显示 subtitle（只在第一页和最后一页显示）
+const shouldShowSubtitle = (slideIndex: number, totalSlides: number): boolean => {
+  return slideIndex === 0 || slideIndex === totalSlides - 1;
+};
+
+// Mermaid 图表组件
+const MermaidChart: React.FC<{code: string}> = ({code}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [svg, setSvg] = useState<string>('');
+  const [error, setError] = useState<string>('');
+
+  console.log('[MermaidChart] Rendering with code:', code.substring(0, 50));
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const renderMermaid = async () => {
+      console.log('[MermaidChart] Starting render...');
+      try {
+        const mermaid = await import('mermaid');
+        const {default: mermaidLib} = mermaid;
+        console.log('[MermaidChart] Mermaid lib loaded');
+
+        mermaidLib.initialize({
+          startOnLoad: false,
+          theme: 'dark',
+          themeVariables: {
+            primaryColor: '#3b82f6',
+            primaryTextColor: '#f8fafc',
+            primaryBorderColor: '#60a5fa',
+            lineColor: '#94a3b8',
+            secondaryColor: '#1e293b',
+            tertiaryColor: '#0f172a',
+            background: 'transparent',
+            mainBkg: '#1e293b',
+            secondBkg: '#0f172a',
+            nodeBorder: '#60a5fa',
+            clusterBkg: '#1e293b',
+            clusterBorder: '#3b82f6',
+            titleColor: '#f8fafc',
+            edgeLabelBackground: '#0f172a',
+            nodeTextColor: '#f8fafc',
+          },
+          flowchart: {
+            useMaxWidth: true,
+            htmlLabels: true,
+            curve: 'basis',
+          },
+          sequence: {
+            useMaxWidth: true,
+          },
+          gantt: {
+            useMaxWidth: true,
+          },
+        });
+
+        const {svg: renderedSvg} = await mermaidLib.render(
+          `mermaid-${Math.random().toString(36).slice(2)}`,
+          code
+        );
+        console.log('[MermaidChart] Rendered successfully, svg length:', renderedSvg.length);
+
+        if (!cancelled) {
+          setSvg(renderedSvg);
+        }
+      } catch (err) {
+        console.error('[MermaidChart] Render error:', err);
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : '渲染失败');
+        }
+      }
+    };
+
+    renderMermaid();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [code]);
+
+  if (error) {
+    return (
+      <div style={styles.mermaidError}>
+        <div style={styles.mermaidErrorTitle}>⚠️ Mermaid 渲染错误</div>
+        <pre style={styles.mermaidErrorCode}>{error}</pre>
+        <pre style={styles.mermaidSource}>{code}</pre>
+      </div>
+    );
+  }
+
+  if (!svg) {
+    return (
+      <div style={styles.mermaidLoading}>
+        <div style={styles.mermaidLoadingSpinner} />
+        <span>渲染图表中...</span>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      ref={containerRef}
+      style={styles.mermaidContainer}
+      dangerouslySetInnerHTML={{__html: svg}}
+    />
+  );
+};
 
 export type MarkdownVideoProps = {
   markdown: string;
@@ -40,15 +152,60 @@ const markdownComponents: Components = {
   ol: ({children}) => <ol style={styles.list}>{children}</ol>,
   li: ({children}) => <li style={styles.listItem}>{children}</li>,
   blockquote: ({children}) => <blockquote style={styles.blockquote}>{children}</blockquote>,
-  code: ({children, className}) => {
+  code: ({children, className, node}) => {
     const isInline = !className;
-    return isInline ? (
-      <code style={styles.inlineCode}>{children}</code>
-    ) : (
-      <pre style={styles.preformatted}>
-        <code>{children}</code>
-      </pre>
+
+    console.log('[MarkdownVideo] code component called, className:', className, 'isInline:', isInline);
+
+    // 行内代码
+    if (isInline) {
+      return <code style={styles.inlineCode}>{children}</code>;
+    }
+
+    // 代码块 - 检查是否是 mermaid
+    const language = className?.replace(/^language-/, '') ?? '';
+    const code = String(children).replace(/\n$/, '');
+
+    console.log('[MarkdownVideo] code block language:', language);
+
+    if (language === 'mermaid') {
+      return <MermaidChart code={code} />;
+    }
+
+    // 其他代码块
+    return <code style={styles.codeBlock} className={className}>{children}</code>;
+  },
+  pre: ({children, node}) => {
+    // 调试: 打印 node 信息
+    console.log('[MarkdownVideo] pre component called, node:', node);
+    console.log('[MarkdownVideo] children:', children);
+
+    // 从 children 中提取 code 元素的信息
+    const childrenArray = React.Children.toArray(children);
+    console.log('[MarkdownVideo] childrenArray:', childrenArray);
+
+    const codeElement = childrenArray.find(
+      (child): child is React.ReactElement =>
+        React.isValidElement(child)
     );
+
+    console.log('[MarkdownVideo] codeElement:', codeElement);
+
+    if (codeElement && React.isValidElement(codeElement)) {
+      const props = codeElement.props as {className?: string; children?: React.ReactNode};
+      const className = props.className || '';
+      const language = className.replace(/^language-/, '');
+      const code = String(props.children || '').replace(/\n$/, '');
+
+      console.log('[MarkdownVideo] detected language:', language, 'className:', className);
+
+      // 检测 mermaid 代码块
+      if (language === 'mermaid') {
+        return <MermaidChart code={code} />;
+      }
+    }
+
+    return <pre style={styles.preformatted}>{children}</pre>;
   },
   strong: ({children}) => <strong style={styles.strong}>{children}</strong>,
 };
@@ -749,7 +906,7 @@ const HeroSlideLayout: React.FC<{
 }> = ({accentColor, presentation, slide, slideIndex, structure}) => {
   const highlightItems = structure.bulletItems.slice(0, 3);
   const lead = structure.paragraphs[0] ?? getNarrationSentences(slide.narration)[0] ?? '';
-  const supportText = structure.paragraphs[1] ?? presentation.meta.subtitle ?? '';
+  const supportText = structure.paragraphs[1] ?? (shouldShowSubtitle(slideIndex, presentation.slides.length) ? presentation.meta.subtitle : '') ?? '';
   const heroIcon = getSlideIcon(slide, 'hero', structure);
   const itemColors = getDistinctItemToneColors({accentColor, items: highlightItems, variant: 'hero'});
 
@@ -807,7 +964,7 @@ const SplitListSlideLayout: React.FC<{
 }> = ({accentColor, presentation, slide, slideIndex, structure}) => {
   const items = (structure.bulletItems.length > 0 ? structure.bulletItems : structure.orderedItems).slice(0, 5);
   const lead = structure.paragraphs[0] ?? getNarrationSentences(slide.narration)[0] ?? '';
-  const detail = structure.paragraphs[1] ?? presentation.meta.subtitle ?? '';
+  const detail = structure.paragraphs[1] ?? (shouldShowSubtitle(slideIndex, presentation.slides.length) ? presentation.meta.subtitle : '') ?? '';
   const slideIcon = getSlideIcon(slide, 'split-list', structure);
   const itemColors = getDistinctItemToneColors({accentColor, items, variant: 'split-list'});
   const isReversed = slideIndex % 2 === 1;
@@ -1002,7 +1159,7 @@ const TimelineSlideLayout: React.FC<{
 }> = ({accentColor, presentation, slide, slideIndex, structure}) => {
   const items = [...structure.orderedItems, ...structure.bulletItems].slice(0, 5);
   const intro = structure.paragraphs[0] ?? getNarrationSentences(slide.narration)[0] ?? '';
-  const support = structure.paragraphs[1] ?? presentation.meta.subtitle ?? '';
+  const support = structure.paragraphs[1] ?? (shouldShowSubtitle(slideIndex, presentation.slides.length) ? presentation.meta.subtitle : '') ?? '';
   const slideIcon = getSlideIcon(slide, 'timeline', structure);
   const itemColors = getDistinctItemToneColors({accentColor, items, variant: 'timeline'});
 
@@ -1110,7 +1267,7 @@ const SpotlightSlideLayout: React.FC<{
 }> = ({accentColor, presentation, slide, slideIndex, structure}) => {
   const sentences = getNarrationSentences(slide.narration);
   const spotlight = structure.strongPhrases[0] ?? sentences.at(-1) ?? slide.heading;
-  const support = structure.paragraphs[0] ?? sentences[0] ?? presentation.meta.subtitle ?? '';
+  const support = structure.paragraphs[0] ?? sentences[0] ?? (shouldShowSubtitle(slideIndex, presentation.slides.length) ? presentation.meta.subtitle : '') ?? '';
   const railItems = [...structure.bulletItems, ...structure.orderedItems].slice(0, 3);
   const slideIcon = getSlideIcon(slide, 'spotlight', structure);
   const itemColors = getDistinctItemToneColors({accentColor, items: railItems, variant: 'spotlight'});
@@ -1194,6 +1351,7 @@ const CodeSlideLayout: React.FC<{
   const lead = structure.paragraphs[0] ?? getNarrationSentences(slide.narration)[0] ?? '';
   const codeLines = (structure.codeBlock ?? '').split('\n');
   const slideIcon = getSlideIcon(slide, 'code', structure);
+  const isMermaid = structure.codeLanguage === 'mermaid';
 
   return (
     <SceneChrome
@@ -1219,7 +1377,7 @@ const CodeSlideLayout: React.FC<{
           </div>
           <div style={styles.primaryTitle}>{slide.heading}</div>
           {lead ? <div style={styles.largeBody}>{lead}</div> : null}
-          {presentation.meta.subtitle ? <div style={styles.secondaryBody}>{presentation.meta.subtitle}</div> : null}
+          {shouldShowSubtitle(slideIndex, presentation.slides.length) && presentation.meta.subtitle ? <div style={styles.secondaryBody}>{presentation.meta.subtitle}</div> : null}
         </div>
 
         <div style={{...styles.codeCard, borderColor: `${accentColor}2a`, boxShadow: `0 32px 80px ${accentColor}14`}}>
@@ -1235,14 +1393,20 @@ const CodeSlideLayout: React.FC<{
             </div>
           </div>
 
-          <div style={styles.codeBody}>
-            {codeLines.map((line, index) => (
-              <div key={`${line}-${index}`} style={styles.codeRow}>
-                <div style={styles.codeLineNumber}>{index + 1}</div>
-                <div style={styles.codeLineText}>{line || ' '}</div>
-              </div>
-            ))}
-          </div>
+          {isMermaid ? (
+            <div style={styles.mermaidSlideContainer}>
+              <MermaidChart code={structure.codeBlock ?? ''} />
+            </div>
+          ) : (
+            <div style={styles.codeBody}>
+              {codeLines.map((line, index) => (
+                <div key={`${line}-${index}`} style={styles.codeRow}>
+                  <div style={styles.codeLineNumber}>{index + 1}</div>
+                  <div style={styles.codeLineText}>{line || ' '}</div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </SceneChrome>
@@ -1286,7 +1450,7 @@ const PanelSlideLayout: React.FC<{
           </div>
         </div>
 
-        {presentation.meta.subtitle ? <div style={styles.subtitle}>{presentation.meta.subtitle}</div> : null}
+        {shouldShowSubtitle(slideIndex, presentation.slides.length) && presentation.meta.subtitle ? <div style={styles.subtitle}>{presentation.meta.subtitle}</div> : null}
 
         <div style={styles.markdownBody}>
           <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
@@ -1423,6 +1587,13 @@ export const MarkdownVideo: React.FC<MarkdownVideoProps> = ({
     </AbsoluteFill>
   );
 };
+
+const spinKeyframes = `
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+`;
 
 const styles: Record<string, React.CSSProperties> = {
   container: {
@@ -1951,6 +2122,14 @@ const styles: Record<string, React.CSSProperties> = {
     padding: '20px 24px 24px',
     overflow: 'hidden',
   },
+  mermaidSlideContainer: {
+    flex: 1,
+    padding: '20px 24px 24px',
+    overflow: 'hidden',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   codeRow: {
     display: 'grid',
     gridTemplateColumns: '56px 1fr',
@@ -2089,6 +2268,11 @@ const styles: Record<string, React.CSSProperties> = {
     lineHeight: 1.55,
     overflow: 'hidden',
   },
+  codeBlock: {
+    fontFamily: 'SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+    fontSize: 22,
+    lineHeight: 1.55,
+  },
   footer: {
     position: 'absolute',
     left: 64,
@@ -2173,5 +2357,60 @@ const styles: Record<string, React.CSSProperties> = {
     color: '#f8fafc',
     textAlign: 'center',
     textShadow: '0 3px 18px rgba(2, 6, 23, 0.88), 0 1px 2px rgba(2, 6, 23, 0.92)',
+  },
+  mermaidContainer: {
+    width: '100%',
+    display: 'flex',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: '20px 0',
+    background: 'rgba(15, 23, 42, 0.5)',
+    borderRadius: 16,
+    border: '1px solid rgba(96, 165, 250, 0.2)',
+  },
+  mermaidLoading: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+    padding: '40px',
+    color: '#94a3b8',
+    fontSize: 24,
+  },
+  mermaidLoadingSpinner: {
+    width: 24,
+    height: 24,
+    border: '3px solid rgba(96, 165, 250, 0.3)',
+    borderTop: '3px solid #60a5fa',
+    borderRadius: '50%',
+    animation: 'spin 1s linear infinite',
+  },
+  mermaidError: {
+    padding: '24px',
+    background: 'rgba(248, 113, 113, 0.1)',
+    border: '1px solid rgba(248, 113, 113, 0.3)',
+    borderRadius: 16,
+    color: '#f87171',
+  },
+  mermaidErrorTitle: {
+    fontSize: 24,
+    fontWeight: 700,
+    marginBottom: 12,
+  },
+  mermaidErrorCode: {
+    fontSize: 16,
+    padding: '12px',
+    background: 'rgba(0, 0, 0, 0.3)',
+    borderRadius: 8,
+    marginBottom: 12,
+    overflow: 'auto',
+  },
+  mermaidSource: {
+    fontSize: 14,
+    padding: '12px',
+    background: 'rgba(0, 0, 0, 0.3)',
+    borderRadius: 8,
+    color: '#94a3b8',
+    overflow: 'auto',
   },
 };
