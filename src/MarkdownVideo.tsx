@@ -802,6 +802,15 @@ const SceneChrome: React.FC<{
     extrapolateRight: 'clamp',
   });
 
+  // ── 退场动画：最后 8 帧 fade-out + 轻微缩小 ──
+  const exitStart = Math.max(0, slide.durationInFrames - 8);
+  const exitProgress = interpolate(frame, [exitStart, slide.durationInFrames], [0, 1], {
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+  });
+  const exitOpacity = 1 - exitProgress * 0.6;
+  const exitScale = 1 - exitProgress * 0.02;
+
   const durationSeconds = Math.max(1, Math.round(slide.durationInFrames / fps));
   const layoutTheme = getLayoutTheme(accentColor, variant);
 
@@ -852,8 +861,8 @@ const SceneChrome: React.FC<{
       <div
         style={{
           ...styles.contentStage,
-          opacity: contentOpacity,
-          transform: `translateY(${y}px) scale(${0.965 + entrance * 0.035})`,
+          opacity: contentOpacity * exitOpacity,
+          transform: `translateY(${y}px) scale(${(0.965 + entrance * 0.035) * exitScale})`,
         }}
       >
         {children}
@@ -897,6 +906,33 @@ const SceneChrome: React.FC<{
   );
 };
 
+// ── Stagger 动画工具 ─────────────────────────────────────────
+const useItemStagger = (frame: number, index: number): React.CSSProperties => {
+  const delay = 8 + index * 5;
+  const progress = interpolate(frame, [delay, delay + 10], [0, 1], {
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+    easing: Easing.out(Easing.cubic),
+  });
+  return {
+    opacity: progress,
+    transform: `translateY(${interpolate(progress, [0, 1], [20, 0])}px)`,
+  };
+};
+
+const useIconPop = (frame: number, fps: number, delay = 4): React.CSSProperties => {
+  const pop = spring({
+    frame: Math.max(0, frame - delay),
+    fps,
+    config: {damping: 12, stiffness: 180, mass: 0.6},
+    durationInFrames: 14,
+  });
+  return {
+    transform: `scale(${0.7 + pop * 0.3})`,
+    opacity: pop,
+  };
+};
+
 const HeroSlideLayout: React.FC<{
   accentColor: string;
   presentation: MarkdownPresentation;
@@ -909,6 +945,9 @@ const HeroSlideLayout: React.FC<{
   const supportText = structure.paragraphs[1] ?? (shouldShowSubtitle(slideIndex, presentation.slides.length) ? presentation.meta.subtitle : '') ?? '';
   const heroIcon = getSlideIcon(slide, 'hero', structure);
   const itemColors = getDistinctItemToneColors({accentColor, items: highlightItems, variant: 'hero'});
+  const frame = useCurrentFrame();
+  const {fps} = useVideoConfig();
+  const iconPopStyle = useIconPop(frame, fps);
 
   return (
     <SceneChrome
@@ -921,7 +960,9 @@ const HeroSlideLayout: React.FC<{
     >
       <div style={styles.heroShell}>
         <div style={styles.labelRow}>
-          <IconBadge name={heroIcon} color={accentColor} size={56} tone="solid" />
+          <div style={iconPopStyle}>
+            <IconBadge name={heroIcon} color={accentColor} size={56} tone="solid" />
+          </div>
           <div style={{...styles.heroKicker, color: accentColor, marginBottom: 0}}>Featured Topic</div>
         </div>
         <div style={styles.heroHeading}>{slide.heading}</div>
@@ -932,6 +973,7 @@ const HeroSlideLayout: React.FC<{
             {highlightItems.map((item, index) => {
               const toneColor = itemColors[index] ?? accentColor;
               const itemIcon = getItemIcon(item, index, 'hero');
+              const stagger = useItemStagger(frame, index);
 
               return (
                 <div
@@ -941,6 +983,7 @@ const HeroSlideLayout: React.FC<{
                     borderColor: `${toneColor}4d`,
                     background: `linear-gradient(135deg, ${toneColor}18, rgba(15, 23, 42, 0.82))`,
                     boxShadow: `0 18px 40px ${toneColor}14`,
+                    ...stagger,
                   }}
                 >
                   <IconBadge name={itemIcon} color={toneColor} size={38} tone="soft" />
@@ -962,6 +1005,7 @@ const SplitListSlideLayout: React.FC<{
   slideIndex: number;
   structure: SlideStructure;
 }> = ({accentColor, presentation, slide, slideIndex, structure}) => {
+  const frame = useCurrentFrame();
   const items = (structure.bulletItems.length > 0 ? structure.bulletItems : structure.orderedItems).slice(0, 5);
   const lead = structure.paragraphs[0] ?? getNarrationSentences(slide.narration)[0] ?? '';
   const detail = structure.paragraphs[1] ?? (shouldShowSubtitle(slideIndex, presentation.slides.length) ? presentation.meta.subtitle : '') ?? '';
@@ -993,6 +1037,7 @@ const SplitListSlideLayout: React.FC<{
       {items.map((item, index) => {
         const toneColor = itemColors[index] ?? accentColor;
         const itemIcon = getItemIcon(item, index, 'split-list');
+        const stagger = useItemStagger(frame, index);
 
         return (
           <div
@@ -1002,6 +1047,7 @@ const SplitListSlideLayout: React.FC<{
               borderColor: `${toneColor}52`,
               background: `linear-gradient(135deg, ${toneColor}${index === 0 ? '1f' : '14'}, rgba(15, 23, 42, 0.9))`,
               boxShadow: `0 18px 48px ${toneColor}18`,
+              ...stagger,
             }}
           >
             <div style={styles.featureMetaColumn}>
@@ -1062,6 +1108,7 @@ const GridSlideLayout: React.FC<{
   slideIndex: number;
   structure: SlideStructure;
 }> = ({accentColor, presentation, slide, slideIndex, structure}) => {
+  const frame = useCurrentFrame();
   const items = [...structure.orderedItems, ...structure.bulletItems].slice(0, 6);
   const intro = structure.paragraphs[0] ?? getNarrationSentences(slide.narration)[0] ?? '';
   const slideIcon = getSlideIcon(slide, 'grid', structure);
@@ -1103,6 +1150,7 @@ const GridSlideLayout: React.FC<{
           {items.map((item, index) => {
             const toneColor = itemColors[index] ?? accentColor;
             const itemIcon = getItemIcon(item, index, 'grid');
+            const stagger = useItemStagger(frame, index);
 
             return (
               <div
@@ -1113,6 +1161,7 @@ const GridSlideLayout: React.FC<{
                   boxShadow: `0 18px 48px ${toneColor}14`,
                   borderColor: `${toneColor}4a`,
                   background: `linear-gradient(180deg, ${toneColor}18, rgba(15, 23, 42, 0.76))`,
+                  ...stagger,
                 }}
               >
                 <div style={styles.metricTopRow}>
@@ -1157,6 +1206,7 @@ const TimelineSlideLayout: React.FC<{
   slideIndex: number;
   structure: SlideStructure;
 }> = ({accentColor, presentation, slide, slideIndex, structure}) => {
+  const frame = useCurrentFrame();
   const items = [...structure.orderedItems, ...structure.bulletItems].slice(0, 5);
   const intro = structure.paragraphs[0] ?? getNarrationSentences(slide.narration)[0] ?? '';
   const support = structure.paragraphs[1] ?? (shouldShowSubtitle(slideIndex, presentation.slides.length) ? presentation.meta.subtitle : '') ?? '';
@@ -1194,9 +1244,10 @@ const TimelineSlideLayout: React.FC<{
           {items.map((item, index) => {
             const toneColor = itemColors[index] ?? accentColor;
             const itemIcon = getItemIcon(item, index, 'timeline');
+            const stagger = useItemStagger(frame, index);
 
             return (
-              <div key={`${item}-${index}`} style={styles.timelineStep}>
+              <div key={`${item}-${index}`} style={{...styles.timelineStep, ...stagger}}>
                 {index < items.length - 1 ? (
                   <div
                     style={{
@@ -1265,6 +1316,7 @@ const SpotlightSlideLayout: React.FC<{
   slideIndex: number;
   structure: SlideStructure;
 }> = ({accentColor, presentation, slide, slideIndex, structure}) => {
+  const frame = useCurrentFrame();
   const sentences = getNarrationSentences(slide.narration);
   const spotlight = structure.strongPhrases[0] ?? sentences.at(-1) ?? slide.heading;
   const support = structure.paragraphs[0] ?? sentences[0] ?? (shouldShowSubtitle(slideIndex, presentation.slides.length) ? presentation.meta.subtitle : '') ?? '';
@@ -1304,6 +1356,7 @@ const SpotlightSlideLayout: React.FC<{
             {railItems.map((item, index) => {
               const toneColor = itemColors[index] ?? accentColor;
               const itemIcon = getItemIcon(item, index, 'spotlight');
+              const stagger = useItemStagger(frame, index);
 
               return (
                 <div
@@ -1313,6 +1366,7 @@ const SpotlightSlideLayout: React.FC<{
                     borderColor: `${toneColor}3a`,
                     background: `linear-gradient(135deg, ${toneColor}16, rgba(15, 23, 42, 0.78))`,
                     boxShadow: `0 16px 36px ${toneColor}14`,
+                    ...stagger,
                   }}
                 >
                   <div style={styles.sideRailItemInner}>

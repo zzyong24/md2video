@@ -1,8 +1,10 @@
+import {createHash} from 'node:crypto';
 import {spawn, spawnSync} from 'node:child_process';
-import {existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createInterface} from 'node:readline';
+import {normalizeForTTS} from './normalize-for-tts.mjs';
 
 export const DEFAULT_FPS = 30;
 export const AUDIO_TAIL_SECONDS = 0.45;
@@ -13,6 +15,34 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const QWEN_WORKER_PATH = join(__dirname, '..', 'qwen_tts_worker.py');
 const COSYVOICE_WORKER_PATH = join(__dirname, '..', 'cosyvoice_tts_worker.py');
+
+// ── TTS 缓存 ────────────────────────────────────────────────
+const TTS_CACHE_DIR = join(process.cwd(), '.cache', 'tts');
+
+const ttsHash = (text, extraKeys = []) => {
+  const h = createHash('md5');
+  h.update(text);
+  for (const k of extraKeys) h.update(String(k ?? ''));
+  return h.digest('hex').slice(0, 16);
+};
+
+const checkTtsCache = (hash, outputPath) => {
+  mkdirSync(TTS_CACHE_DIR, {recursive: true});
+  const cachePath = join(TTS_CACHE_DIR, `${hash}.wav`);
+  if (existsSync(cachePath)) {
+    copyFileSync(cachePath, outputPath);
+    return true;
+  }
+  return false;
+};
+
+const saveTtsCache = (hash, outputPath) => {
+  mkdirSync(TTS_CACHE_DIR, {recursive: true});
+  const cachePath = join(TTS_CACHE_DIR, `${hash}.wav`);
+  if (existsSync(outputPath)) {
+    copyFileSync(outputPath, cachePath);
+  }
+};
 
 export const clamp = (value, min, max) => {
   return Math.min(Math.max(value, min), max);
@@ -185,6 +215,17 @@ export const splitCaptionSegments = (text) => {
     .filter(Boolean);
 };
 
+const segmentWeight = (text) => {
+  let w = 0;
+  for (const ch of text.replace(/\s+/g, '')) {
+    if (/\d/.test(ch)) w += 1.8;
+    else if (/[a-zA-Z]/.test(ch)) w += 0.5;
+    else if (/[\u4e00-\u9fff]/.test(ch)) w += 1.0;
+    else w += 0.2;
+  }
+  return Math.max(w, 1);
+};
+
 export const buildCaptionCues = (text, durationInFrames, fps) => {
   const segments = splitCaptionSegments(text);
 
@@ -193,7 +234,7 @@ export const buildCaptionCues = (text, durationInFrames, fps) => {
   }
 
   const minimumFrames = Math.max(Math.round(fps * 0.9), 12);
-  const weights = segments.map((segment) => Math.max(segment.replace(/\s+/g, '').length, 2));
+  const weights = segments.map((segment) => segmentWeight(segment));
   const totalWeight = weights.reduce((sum, value) => sum + value, 0);
   const cues = [];
   let cursor = 0;
@@ -699,31 +740,46 @@ const generateSpeechWithCosyvoiceAsync = async ({slides, ttsConfig}) => {
     throw new Error('CosyVoice 需要参考音频。请设置环境变量 COSYVOICE_REFERENCE_AUDIO 或在 frontmatter 中添加 ttsReferenceAudio 字段。');
   }
 
-  const items = slides
+  // 规范化文本 + 缓存检查
+  const allItems = slides
     .filter((slide) => slide.narration)
-    .map((slide) => ({
-      text: slide.narration,
-      outputPath: slide.audioOutputPath,
-      language: ttsConfig.language,
-    }));
+    .map((slide) => {
+      const normalizedText = normalizeForTTS(slide.narration);
+      const hash = ttsHash(normalizedText, [ttsConfig.model, ttsConfig.referenceAudio, ttsConfig.speed]);
+      const cached = checkTtsCache(hash, slide.audioOutputPath);
+      return {
+        text: normalizedText,
+        outputPath: slide.audioOutputPath,
+        language: ttsConfig.language,
+        hash,
+        cached,
+      };
+    });
 
-  if (items.length === 0) {
+  const uncachedItems = allItems.filter((item) => !item.cached);
+  const cachedCount = allItems.length - uncachedItems.length;
+
+  if (cachedCount > 0) {
+    console.log(`[cosyvoice] ${cachedCount}/${allItems.length} slides hit TTS cache, skipping`);
+  }
+
+  if (uncachedItems.length === 0) {
+    console.log('[cosyvoice] all slides cached, no TTS generation needed');
     return;
   }
 
   console.log(`[cosyvoice] 使用模型: ${ttsConfig.model}`);
   console.log(`[cosyvoice] 参考音频: ${ttsConfig.referenceAudio}`);
   console.log(`[cosyvoice] prompt_text: ${ttsConfig.promptText ? ttsConfig.promptText.substring(0, 50) + '...' : '(未设置，使用默认)'}`);
-  console.log(`[cosyvoice] 待合成: ${items.length} 个音频`);
+  console.log(`[cosyvoice] 待合成: ${uncachedItems.length}/${allItems.length} 个音频`);
 
   const payload = {
     model: ttsConfig.model,
     reference_audio: ttsConfig.referenceAudio,
     speed: ttsConfig.speed,
-    items,
+    items: uncachedItems.map(({text, outputPath, language}) => ({text, outputPath, language})),
   };
-  
-  // 如果提供了 prompt_text，添加到 payload
+
   if (ttsConfig.promptText) {
     payload.prompt_text = ttsConfig.promptText;
     console.log(`[cosyvoice] 已添加 prompt_text 到 payload`);
@@ -739,6 +795,11 @@ const generateSpeechWithCosyvoiceAsync = async ({slides, ttsConfig}) => {
   if (!result.success) {
     const message = result.error ?? 'CosyVoice worker 执行失败';
     throw new Error(`${message}\n\n可先执行: \`python scripts/cosyvoice_tts_worker.py --check\` 检查环境。`);
+  }
+
+  // 存入缓存
+  for (const item of uncachedItems) {
+    saveTtsCache(item.hash, item.outputPath);
   }
 };
 
@@ -789,26 +850,27 @@ const generateSpeechWithCosyvoice = ({slides, ttsConfig}) => {
     throw new Error('CosyVoice 需要参考音频。请设置环境变量 COSYVOICE_REFERENCE_AUDIO 或在 frontmatter 中添加 ttsReferenceAudio 字段。');
   }
 
-  const items = slides
+  const allItems = slides
     .filter((slide) => slide.narration)
-    .map((slide) => ({
-      text: slide.narration,
-      outputPath: slide.audioOutputPath,
-      language: ttsConfig.language,
-    }));
+    .map((slide) => {
+      const normalizedText = normalizeForTTS(slide.narration);
+      const hash = ttsHash(normalizedText, [ttsConfig.model, ttsConfig.referenceAudio, ttsConfig.speed]);
+      const cached = checkTtsCache(hash, slide.audioOutputPath);
+      return {text: normalizedText, outputPath: slide.audioOutputPath, language: ttsConfig.language, hash, cached};
+    });
 
-  if (items.length === 0) {
-    return;
-  }
+  const uncachedItems = allItems.filter((item) => !item.cached);
+  const cachedCount = allItems.length - uncachedItems.length;
+  if (cachedCount > 0) console.log(`[cosyvoice] ${cachedCount}/${allItems.length} slides hit cache`);
+  if (uncachedItems.length === 0) { console.log('[cosyvoice] all cached'); return; }
 
   const payload = {
     model: ttsConfig.model,
     reference_audio: ttsConfig.referenceAudio,
     speed: ttsConfig.speed,
-    items,
+    items: uncachedItems.map(({text, outputPath, language}) => ({text, outputPath, language})),
   };
 
-  // 添加 prompt_text（如果有）
   if (ttsConfig.promptText) {
     payload.prompt_text = ttsConfig.promptText;
   }
@@ -825,6 +887,8 @@ const generateSpeechWithCosyvoice = ({slides, ttsConfig}) => {
     const message = parsed?.error ?? result.stderr ?? result.stdout ?? 'CosyVoice worker 执行失败';
     throw new Error(`${message}\n\n可先执行: \`python scripts/cosyvoice_tts_worker.py --check\` 检查环境。`);
   }
+
+  for (const item of uncachedItems) saveTtsCache(item.hash, item.outputPath);
 };
 
 export const getAudioDurationInSeconds = (audioPath) => {
