@@ -15,6 +15,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const QWEN_WORKER_PATH = join(__dirname, '..', 'qwen_tts_worker.py');
 const COSYVOICE_WORKER_PATH = join(__dirname, '..', 'cosyvoice_tts_worker.py');
+const MINIMAX_WORKER_PATH = join(__dirname, '..', 'minimax_tts_worker.py');
 const WHISPER_WORKER_PATH = join(__dirname, '..', 'whisper_align_worker.py');
 
 // ── TTS 缓存 ────────────────────────────────────────────────
@@ -294,6 +295,10 @@ const normalizeTtsProvider = (value) => {
     return 'cosyvoice-local';
   }
 
+  if (normalized === 'minimax' || normalized === 'minimax-local') {
+    return 'minimax-local';
+  }
+
   return normalized;
 };
 
@@ -433,6 +438,20 @@ const resolveTtsConfig = ({meta, markdownText, availableVoices = []}) => {
       speed: parseFloat(process.env.COSYVOICE_SPEED ?? '1.0'),
       pythonCommand: resolveDefaultCosyvoicePython(),
       promptText: process.env.COSYVOICE_PROMPT_TEXT ?? meta.ttsPromptText,
+    };
+  }
+
+  if (provider === 'minimax-local') {
+    return {
+      provider,
+      language,
+      requestedVoice,
+      voice: requestedVoice,
+      rate,
+      instruction,
+      referenceAudio: process.env.MINIMAX_REFERENCE_AUDIO ?? meta.ttsReferenceAudio,
+      voiceId: process.env.MINIMAX_VOICE_ID ?? meta.ttsVoiceId,
+      speed: parseFloat(process.env.MINIMAX_SPEED ?? '1.0'),
     };
   }
 
@@ -892,6 +911,72 @@ const generateSpeechWithCosyvoice = ({slides, ttsConfig}) => {
   for (const item of uncachedItems) saveTtsCache(item.hash, item.outputPath);
 };
 
+// ========== MiniMax TTS ==========
+
+const generateSpeechWithMinimax = async ({slides, ttsConfig}) => {
+  if (!ttsConfig.voiceId) {
+    throw new Error('MiniMax 需要 voice_id。请先运行音色克隆，或设置环境变量 MINIMAX_VOICE_ID。\n音色克隆方法: python scripts/minimax_tts_worker.py --clone /path/to/audio.wav');
+  }
+
+  const allItems = slides
+    .filter((slide) => slide.narration)
+    .map((slide) => {
+      const normalizedText = normalizeForTTS(slide.narration);
+      const hash = ttsHash(normalizedText, [ttsConfig.voiceId, ttsConfig.speed]);
+      const cached = checkTtsCache(hash, slide.audioOutputPath);
+      return {text: normalizedText, outputPath: slide.audioOutputPath, hash, cached};
+    });
+
+  const uncachedItems = allItems.filter((item) => !item.cached);
+  const cachedCount = allItems.length - uncachedItems.length;
+  if (cachedCount > 0) console.log(`[minimax] ${cachedCount}/${allItems.length} slides hit cache`);
+  if (uncachedItems.length === 0) { console.log('[minimax] all cached'); return; }
+
+  const payload = {
+    voice_id: ttsConfig.voiceId,
+    speed: ttsConfig.speed ?? 1.0,
+    items: uncachedItems.map(({text, outputPath}) => ({text, outputPath})),
+  };
+
+  console.log(`[minimax] voice_id: ${ttsConfig.voiceId}, speed: ${payload.speed}, 待合成: ${uncachedItems.length}/${allItems.length} 个`);
+
+  return new Promise((resolve, reject) => {
+    const startTime = Date.now();
+    const child = spawn(
+      'python3',
+      ['-u', MINIMAX_WORKER_PATH, '--voice-id', ttsConfig.voiceId, '--speed', String(payload.speed)],
+      {stdio: ['pipe', 'pipe', 'pipe']},
+    );
+
+    const stdoutLines = [];
+    const stderrLines = [];
+
+    child.stdout.on('data', (chunk) => stdoutLines.push(chunk.toString()));
+    child.stderr.on('data', (chunk) => {
+      const line = chunk.toString();
+      if (line.includes('[minimax]')) process.stdout.write(line + '\n');
+      else stderrLines.push(line);
+    });
+
+    child.on('close', (code) => {
+      const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+      console.log(`[minimax] Worker 完成，耗时 ${elapsed}s，退出码: ${code}`);
+      if (code !== 0) {
+        reject(new Error(stderrLines.join('\n') || 'MiniMax worker 执行失败'));
+        return;
+      }
+      // 存入缓存
+      for (const item of uncachedItems) saveTtsCache(item.hash, item.outputPath);
+      resolve({ok: true});
+    });
+
+    child.on('error', (err) => reject(new Error(`MiniMax worker 启动失败: ${err.message}`)));
+
+    child.stdin.write(JSON.stringify(payload));
+    child.stdin.end();
+  });
+};
+
 // ── Whisper 对齐（可选，WHISPER_ALIGN=1 启用）─────────────
 
 const WHISPER_ENABLED = process.env.WHISPER_ALIGN === '1' || process.env.WHISPER_ALIGN === 'true';
@@ -1045,6 +1130,8 @@ export const createPresentationAssetsAsync = async ({markdownText, fps, assetDir
       await generateSpeechWithQwenAsync({slides: slideDrafts, ttsConfig});
     } else if (ttsConfig.provider === 'cosyvoice-local') {
       await generateSpeechWithCosyvoiceAsync({slides: slideDrafts, ttsConfig});
+    } else if (ttsConfig.provider === 'minimax-local') {
+      await generateSpeechWithMinimax({slides: slideDrafts, ttsConfig});
     } else {
       slideDrafts.forEach((slide) => {
         if (!slide.narration) {
